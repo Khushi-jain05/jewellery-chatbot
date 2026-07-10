@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: jewellery-chatbot
+    env: docker
+    plan: standard        # torch + CLIP + Chromium need real RAM - see notes below
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false        # you'll paste the real key in the Render dashboard, not in git
+    healthCheckPath: /
