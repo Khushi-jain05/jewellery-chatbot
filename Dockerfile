@@ -4,6 +4,10 @@
 # of it instead of fighting apt-get dependency lists by hand.
 FROM mcr.microsoft.com/playwright/python:v1.47.0-jammy
 
+# Stream Python stdout/stderr straight to the Render logs instead of buffering
+# it - without this, print()s and tracebacks may never show up in the dashboard.
+ENV PYTHONUNBUFFERED=1
+
 WORKDIR /app
 
 COPY requirements.txt .

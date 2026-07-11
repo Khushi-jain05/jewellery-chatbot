@@ -29,12 +29,17 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 from playwright.async_api import async_playwright
 from groq import Groq
-from sentence_transformers import SentenceTransformer
 import numpy as np
-import cv2
-from rembg import remove as rembg_remove
 
 import gradio as gr
+
+# DEPLOYMENT NOTE: PyTorch/CLIP (sentence_transformers), cv2 and rembg are NOT
+# imported here at module load. Importing them (and loading the ~1.7GB CLIP
+# model) at startup delays binding the web port by minutes and blows past the
+# RAM of a small Render instance, so the container is killed before it opens a
+# port and Render fails the deploy with "no open ports detected". They are now
+# imported lazily inside the image-search functions, so the app boots fast and
+# only pays that cost the first time someone actually uses image search.
 
 # ============================================================================
 # 3. Configuration
@@ -379,7 +384,18 @@ def chat_with_bot(user_message, chat_history):
 # ============================================================================
 
 CLIP_MODEL_NAME = 'clip-ViT-L-14'
-clip_model = SentenceTransformer(CLIP_MODEL_NAME)
+_clip_model = None
+
+def get_clip_model():
+    """Load the CLIP model on first use instead of at import time (see the
+    deployment note near the top imports). Keeps startup fast/light so the web
+    port binds immediately; the heavy model only loads when image search runs."""
+    global _clip_model
+    if _clip_model is None:
+        from sentence_transformers import SentenceTransformer
+        print(f'Loading CLIP model {CLIP_MODEL_NAME} (first image request - this can take a while)...')
+        _clip_model = SentenceTransformer(CLIP_MODEL_NAME)
+    return _clip_model
 
 def download_image(url, timeout=8):
     try:
@@ -396,7 +412,7 @@ def build_image_index(df):
         img = download_image(row['image'])
         if img is None:
             continue
-        emb = clip_model.encode(img, convert_to_numpy=True)
+        emb = get_clip_model().encode(img, convert_to_numpy=True)
         embeddings.append(emb)
         idx_list.append(idx)
     if embeddings:
@@ -412,6 +428,7 @@ image_index, image_embeddings = [], None
 # ============================================================================
 
 def _skin_mask(rgb_arr):
+    import cv2
     ycrcb = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2YCrCb)
     lower = np.array([0, 133, 77], dtype=np.uint8)
     upper = np.array([255, 173, 127], dtype=np.uint8)
@@ -420,6 +437,8 @@ def _skin_mask(rgb_arr):
 MIN_CROP_DIM = 260
 
 def crop_to_jewellery(pil_image, pad_frac=0.06, min_area_frac=0.015):
+    import cv2
+    from rembg import remove as rembg_remove
     rgb = pil_image.convert('RGB')
     arr = np.array(rgb)
     h, w = arr.shape[:2]
@@ -511,14 +530,23 @@ MATERIAL_PROMPT_TEMPLATES = {
     ],
 }
 _material_labels = list(MATERIAL_PROMPT_TEMPLATES.keys())
-_material_text_embs = np.vstack([
-    clip_model.encode(MATERIAL_PROMPT_TEMPLATES[label], convert_to_numpy=True).mean(axis=0)
-    for label in _material_labels
-])
+_material_text_embs = None
+
+def get_material_text_embs():
+    """Lazily compute the CLIP text embeddings for each material prompt on first
+    image classification, so importing the module stays cheap and fast."""
+    global _material_text_embs
+    if _material_text_embs is None:
+        model = get_clip_model()
+        _material_text_embs = np.vstack([
+            model.encode(MATERIAL_PROMPT_TEMPLATES[label], convert_to_numpy=True).mean(axis=0)
+            for label in _material_labels
+        ])
+    return _material_text_embs
 
 def classify_material_type(pil_image, temperature=0.05):
-    q_emb = clip_model.encode(pil_image, convert_to_numpy=True).reshape(1, -1)
-    sims = cosine_similarity(q_emb, _material_text_embs)[0]
+    q_emb = get_clip_model().encode(pil_image, convert_to_numpy=True).reshape(1, -1)
+    sims = cosine_similarity(q_emb, get_material_text_embs())[0]
     scaled = sims / temperature
     probs = np.exp(scaled - scaled.max())
     probs = probs / probs.sum()
@@ -534,7 +562,7 @@ def calibrate_similarity(raw_sim):
     pct = (raw_sim - SIM_FLOOR) / (SIM_CEIL - SIM_FLOOR)
     return float(np.clip(pct, 0, 1) * 100)
 
-print('Jewellery cropping + material (metal + stone) classifier ready.')
+print('Image-search module ready (CLIP model loads lazily on the first image request).')
 
 def search_by_image(pil_image, top_k=6, min_match_pct=55, metal_bonus=0.06, metal_conf_trust=60):
     if image_embeddings is None:
@@ -544,7 +572,7 @@ def search_by_image(pil_image, top_k=6, min_match_pct=55, metal_bonus=0.06, meta
     material_probs = classify_material_type(cropped)
     predicted_label, predicted_conf = material_probs[0]
 
-    q_emb = clip_model.encode(cropped, convert_to_numpy=True).reshape(1, -1)
+    q_emb = get_clip_model().encode(cropped, convert_to_numpy=True).reshape(1, -1)
     raw_sims = cosine_similarity(q_emb, image_embeddings)[0]
 
     rows = products_df.loc[image_index].copy()
